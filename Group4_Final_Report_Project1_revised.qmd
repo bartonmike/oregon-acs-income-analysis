@@ -1,0 +1,848 @@
+---
+title: "Group 4 Project 1: Final Report"
+subtitle: "Demographic Predictors of Personal Income in Oregon"
+author: Paul Anderson, Michael Barton, Kevin Kincaid
+format:
+  pdf:
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{float}
+---
+
+```{r}
+#| label: document settings
+#| include: false
+knitr::opts_chunk$set(
+  warning = FALSE,
+  message = FALSE)
+```
+
+```{r}
+#| label: load in packages
+#| include: false
+#| warning: false
+
+#install.packages("ggfortify")
+#install.packages("kableExtra")
+
+library(tidyverse)
+library(patchwork)
+library(ggplot2)
+library(ggfortify)
+library(glmnet)
+library(faraway)
+library(car)
+library(gt)
+library(scales)
+library(survey)
+library(kableExtra)
+```
+
+## Introduction
+
+This report analyzes individual-level data for Oregon residents from the 2020–2024 American Community Survey (ACS) 5-year Public Use Microdata Sample (PUMS) (1). The ACS PUMS provides a representative subsample of the U.S. population with detailed demographic, socioeconomic, and labor market information, enabling analysis at the individual level while preserving confidentiality. Income measures are adjusted to constant dollars using the Census Bureau's adjustment factor. The regression models are fit to the unweighted sample; we return to this under Limitations.
+
+Following the OSEMN (Obtain, Scrub, Explore, Model, and Interpret) framework (2), the report addresses a single question: **how well can personal income be predicted from demographic and socioeconomic characteristics, and does the income gap between men and women change with age and education?** We model log income so that coefficients read as percent differences, test whether the gender gap varies with age and education, and compare a small, interpretable regression model with a LASSO model that searches a much larger set of predictors, judging both on data held out from fitting. Earlier drafts of this project also examined health insurance coverage and commuting; those analyses were removed so that the report could treat one question in depth.
+
+```{r}
+#| label: install-deps
+#| include: false
+# reticulate::virtualenv_create("r-reticulate")
+# reticulate::virtualenv_install("r-reticulate", c("requests", "pandas"))
+```
+
+```{r}
+#| label: add-reticulate
+#| include: false
+# file.edit("~/.Rprofile")
+# add in this 
+# Sys.setenv(RETICULATE_PYTHON_ENV = "r-reticulate")
+```
+
+```{r}
+#| label: optional-pyrestart
+#| include: false
+# run the following restart the python session if needed
+# reticulate::py_run_string("import gc; gc.collect()")
+```
+
+```{python}
+#| label: fetch-metadata
+#| include: false # removed from our output
+#| cache: false
+
+import requests
+import json
+from pathlib import Path
+
+METADATA_PATH = Path("data/pums_variables_metadata.json")
+
+variables = [ # added POBP, JWTRNS, NRC
+    "WAGP", "PINCP", "PERNP", "POVPIP", "HICOV", "ESR",
+    "AGEP", "SEX", "RAC1P", "HISP", "CIT", "YOEP", "MAR", "RELSHIPP",
+    "POBP", "SCHL", "FOD1P", "SCH", "COW", "WKHP", "WKWN", "NAICSP", "OCCP", 
+    "WRK", "JWMNP", "JWTRNS", "PUMA", "MIG", "MIGSP", "POWSP",
+    "DIS", "DPHY", "DREM", "DEAR", "DEYE","HINCP", "HHT", "TEN", "VEH",
+    "NRC", "RETP", "SSP", "SSIP", "PAP", "SEMP",
+    "PWGTP", "ADJINC",
+]
+
+BASE_URL = "https://api.census.gov/data/2024/acs/acs1/pums/variables/{}.json"
+
+if METADATA_PATH.exists():
+    print(f"Loading metadata from cache: {METADATA_PATH}")
+    with open(METADATA_PATH) as f:
+        metadata = json.load(f)
+else:
+    print("Fetching variable metadata from Census API...")
+    METADATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+    metadata = {}
+
+    for var in variables:
+        response = requests.get(BASE_URL.format(var), timeout=30)
+        if response.status_code == 200:
+            metadata[var] = response.json()
+            print(f"  OK: {var}")
+        else:
+            print(f"  FAILED: {var} — {response.status_code}")
+
+    with open(METADATA_PATH, "w") as f:
+        json.dump(metadata, f, indent=2)
+
+    print(f"\nSaved metadata for {len(metadata)} variables to {METADATA_PATH}")
+
+# Preview one variable
+print(json.dumps(metadata.get("WAGP", {}), indent=2))
+```
+
+```{python}
+#| label: fetch-pums
+#| include: false
+#| cache: false
+
+# --- Scrub Start ---
+
+import requests
+import pandas as pd
+from pathlib import Path
+
+API_KEY = "a8f34453c39e419470f405353250f662a508d821"
+YEAR = 2024
+STATE = "41"
+CACHE_PATH = Path("data/pums_oregon_2024.csv")
+
+variables = [
+    # Outcomes
+    "WAGP", "PINCP", "PERNP", "POVPIP", "HICOV", "ESR",
+    # Core demographics
+    "AGEP", "SEX", "RAC1P", "HISP", "CIT", "YOEP", "MAR", "RELSHIPP",
+    "POBP",                                                       # added POBP
+    # Education
+    "SCHL", "FOD1P", "SCH",
+    # Labor market
+    "COW", "WKHP", "WKWN", "NAICSP", "OCCP", "WRK", "JWMNP", "JWTRNS", # added
+    # Geography
+    "PUMA", "MIG", "MIGSP", "POWSP",
+    # Disability & health
+    "DIS", "DPHY", "DREM", "DEAR", "DEYE",
+    # Household context
+    "HINCP", "HHT", "TEN", "VEH", "NRC",                            # added NRC
+    # Income components
+    "RETP", "SSP", "SSIP", "PAP", "SEMP",
+    # Weights & adjustments
+    "PWGTP", "ADJINC","NP",
+]
+
+if CACHE_PATH.exists():
+    print(f"Loading from local cache: {CACHE_PATH}")
+    pums = pd.read_csv(CACHE_PATH, low_memory=False)
+    print(f"Loaded: {len(pums):,} rows, {pums.shape[1]} columns")
+else:
+    print(f"Cache not found — fetching from Census API...")
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    url = (
+        f"https://api.census.gov/data/{YEAR}/acs/acs5/pums"
+        f"?get={','.join(variables)}"
+        f"&for=state:{STATE}"
+        f"&key={API_KEY}"
+    )
+    response = requests.get(url, timeout=60)
+    print(f"Status code: {response.status_code}")
+    if response.status_code == 200:
+        data = response.json()
+        pums = pd.DataFrame(data[1:], columns=data[0])
+        pums.to_csv(CACHE_PATH, index=False)
+        print(f"Saved to {CACHE_PATH}: {len(pums):,} rows, {pums.shape[1]} columns")
+    else:
+        print(f"Error: {response.text[:500]}")
+```
+
+```{r}
+#| label: load-pums
+#| include: false
+
+pums <- read_csv("data/pums_oregon_2024.csv", show_col_types = FALSE)
+
+#glimpse(pums)
+```
+
+```{r}
+#| label: scrub-pums
+#| echo: false
+#| cache: true
+
+pums_clean <- pums |>
+
+  # --- Remove group quarters records ---
+  filter(HINCP != -60000) |>
+
+  # --- Apply income adjustment factor ---
+  mutate(
+    across(c(WAGP, PINCP, PERNP, HINCP, RETP, SSP, SSIP, PAP, SEMP),
+           ~ .x * ADJINC)
+  ) |>
+
+  # --- Recode all N/A sentinels to NA ---
+  mutate(
+    # Income vars: age-based N/A
+    WAGP   = na_if(WAGP,  -1 * ADJINC),
+    PERNP  = na_if(PERNP, -10001 * ADJINC),
+    PINCP  = na_if(PINCP, -19999 * ADJINC),
+    RETP   = na_if(RETP,  -1 * ADJINC),
+    SSP    = na_if(SSP,   -1 * ADJINC),
+    SSIP   = na_if(SSIP,  -1 * ADJINC),
+    PAP    = na_if(PAP,   -1 * ADJINC),
+    SEMP   = na_if(SEMP,  -10001 * ADJINC),
+    # Labor market: 0 = N/A (under 16 or did not work)
+    WKHP   = na_if(WKHP, 0),
+    WKWN   = na_if(WKWN, 0),
+    JWMNP  = na_if(JWMNP, 0),
+    # Other sentinels
+    POVPIP = na_if(POVPIP, -1),
+    ESR    = na_if(ESR, 0),
+    YOEP   = na_if(YOEP, 1937),
+    HHT    = na_if(HHT, 0),
+    TEN    = na_if(TEN, 0),
+    VEH    = na_if(VEH, -1),
+    NRC    = na_if(NRC, -1),
+    DPHY   = na_if(DPHY, 0),
+    DREM   = na_if(DREM, 0),
+    NP     = na_if(NP, 0),
+    # Labor class and work status: 0 = N/A
+    COW    = na_if(COW, 0),
+    WRK    = na_if(WRK, 0),
+  ) |>
+
+  # --- Recode binary vars to logical (1=Yes, 2=No) ---
+  mutate(
+    across(c(DPHY, DREM, DEAR, DEYE, DIS), ~ .x == 1),
+    HICOV = HICOV == 1,
+  ) |>
+
+  # --- Recode categorical vars as factors with labels from metadata ---
+  mutate(
+    SEX = factor(SEX, levels = c(1, 2),
+                 labels = c("Male", "Female")),
+
+    RAC1P = factor(RAC1P, levels = 1:9,
+                   labels = c("White alone", "Black or African American alone",
+                              "American Indian alone", "Alaska Native alone",
+                              "AIAN tribes specified", "Asian alone",
+                              "Native Hawaiian and Other Pacific Islander alone",
+                              "Some other race alone", "Two or More Races")),
+
+    HISP_binary = factor(if_else(HISP == "01", "Not Hispanic", "Hispanic")),
+
+    CIT = factor(CIT, levels = 1:5,
+                 labels = c("Born in US", "Born in PR/territories",
+                            "Born abroad of US citizen parent",
+                            "Naturalized citizen", "Not a US citizen")),
+
+    MAR = factor(MAR, levels = 1:5,
+                 labels = c("Married", "Widowed", "Divorced",
+                            "Separated", "Never married")),
+
+    ESR = factor(ESR, levels = 1:6,
+                 labels = c("Civilian employed at work",
+                            "Civilian employed not at work",
+                            "Unemployed",
+                            "Armed Forces at work",
+                            "Armed Forces not at work",
+                            "Not in labor force")),
+
+    SCH = factor(SCH, levels = 1:3,
+                 labels = c("Not enrolled", "Public school", "Private school")),
+
+    COW = factor(COW, levels = 1:9,
+                 labels = c("Private for-profit", "Private nonprofit",
+                            "Local govt", "State govt", "Federal govt",
+                            "Self-emp incorporated", "Self-emp not incorporated",
+                            "Working without pay", "Unemployed last 5 years")),
+
+    MIG = factor(MIG, levels = 1:3,
+                 labels = c("Same house", "Outside US", "Different house in US")),
+
+    HHT = factor(HHT, levels = 1:7,
+                 labels = c("Married couple household",
+                            "Other family: male householder no spouse",
+                            "Other family: female householder no spouse",
+                            "Nonfamily: male householder living alone",
+                            "Nonfamily: male householder not living alone",
+                            "Nonfamily: female householder living alone",
+                            "Nonfamily: female householder not living alone")),
+
+    TEN = factor(TEN, levels = 1:4,
+                 labels = c("Owned with mortgage", "Owned free and clear",
+                            "Rented", "Occupied without payment")),
+
+    WRK = factor(WRK, levels = 1:2,
+                 labels = c("Worked last week", "Did not work last week")),
+
+    JWTRNS = factor(JWTRNS, levels = 0:12,
+                    labels = c("N/A", "Car truck or van", "Bus",
+                               "Subway or elevated rail",
+                               "Long-distance train or commuter rail",
+                               "Light rail streetcar or trolley",
+                               "Ferryboat", "Taxi or ride-hailing",
+                               "Motorcycle", "Bicycle", "Walked",
+                               "Worked from home", "Other method")),
+
+    POBP_binary = factor(case_when(
+      as.numeric(POBP) <= 56  ~ "Born in US",
+      as.numeric(POBP) == 72  ~ "Born in PR/territories",
+      TRUE                    ~ "Foreign born"
+    )),
+  ) |>
+
+  # --- Drop redundant/replaced columns ---
+  select(-ADJINC, -HISP, -POBP, -state) |>
+
+  # --- Ensure valid person weight ---
+  filter(!is.na(PWGTP), PWGTP > 0)
+
+#glimpse(pums_clean)
+```
+
+## Models and Methods
+
+### Data
+
+```{r}
+#| label: q1-sample
+#| include: false
+
+# --- Analytic sample for the income models ---
+# log() is undefined for zero and negative income, so we count those records
+# (for reporting) and keep only residents with positive personal income.
+income_counts <- pums_clean |>
+  filter(!is.na(PINCP)) |>
+  summarise(
+    n_total    = n(),
+    n_negative = sum(PINCP < 0),
+    n_zero     = sum(PINCP == 0),
+    n_positive = sum(PINCP > 0)
+  )
+
+pums_q1 <- pums_clean |>
+  filter(!is.na(PINCP), PINCP > 0, !is.na(SCHL), !is.na(NP)) |>
+  mutate(logPINCP = log(PINCP))
+
+# helpers for inline numbers
+fmt_n   <- function(x) format(x, big.mark = ",")
+fmt_pct <- function(x, d = 1) formatC(100 * x, format = "f", digits = d)
+```
+
+Each observation is one Oregon resident in the 2020–2024 ACS 5-year PUMS. The response is total personal income (PINCP), in constant dollars. The predictors in the regression models are age (AGEP), educational attainment (SCHL), gender (SEX), race (RAC1P), place of birth (POBP, grouped as U.S.-born, born in Puerto Rico or a territory, or foreign-born), and household size (NP). The LASSO model also considers the other cleaned ACS variables, such as marital status, class of worker, hours and weeks worked, housing tenure, and area of residence (PUMA).
+
+After cleaning (removing group-quarters records, applying the income adjustment factor, and recoding Census missing-value codes), the response is total personal income (PINCP), which the ACS records for residents aged 15 and older.
+
+Personal income can be zero or negative. Of the 168,143 residents with a recorded personal income, 16,140 (9.6%) reported zero income and 238 (0.14%) reported negative income, which occurs when self-employment, business, or investment losses exceed other income. The logarithm is undefined for both, so the analytic sample is restricted to the 151,765 residents with positive income. Our interim analysis used log(PINCP + 1) instead. That shift still fails for negative incomes, which R silently drops as `NaN`, it turns every zero income into a spike at log(1) = 0, and it distorts the percent-change interpretation for small incomes. The models below therefore describe differences in income among people who have positive income; they do not model whether a person has any income at all.
+
+### Exploratory analysis
+
+```{r}
+#| label: fig-income-dist
+#| echo: false
+#| warning: false
+#| fig-height: 2.5
+#| fig-cap: "Distribution of personal income for all residents with a recorded income (left) and of log personal income for the analytic sample with positive income (right)."
+
+p1 <- ggplot(data = filter(pums_clean, !is.na(PINCP)), aes(x = PINCP)) +
+  geom_histogram(binwidth = 30000) +
+  scale_x_continuous(labels = label_dollar(scale = 1e-3, suffix = "k")) +
+  labs(y = "Count", x = "Personal income")
+
+p2 <- ggplot(data = pums_q1, aes(x = logPINCP)) +
+  geom_histogram(binwidth = 0.5) +
+  labs(y = "Count", x = "log(personal income)")
+
+p1 + p2 + plot_layout(ncol = 2)
+```
+
+```{r}
+#| label: eda-incomevage
+#| echo: false
+#| include: false
+
+# This takes a long time to run, adding if statement
+# so it only gets run when needed.
+outfile <- "./figures/eda-incomevage-plot.png"
+
+if (!file.exists(outfile)) {
+  incomevage_plot <- ggplot(pums_clean, aes(x = AGEP, y = PINCP)) +
+    geom_point(alpha = 0.2) +
+    geom_smooth(method = "loess") +
+    scale_y_continuous(labels = label_number()) +
+    labs(title = "Census Data: Personal Income vs Age")
+    ggsave(outfile, plot = incomevage_plot, width = 5, height = 2.5, dpi = 300)
+}
+```
+
+![Personal income versus age, with a loess smoother.](./figures/eda-incomevage-plot.png){#fig-income-age}
+
+```{r}
+#| label: eda-incomeved
+#| echo: false
+#| include: false
+#| warning: false
+
+# This takes a long time to run, adding if statement
+# so it only gets run when needed.
+outfile <- "./eda-incomeved-plot.png"
+
+if (!file.exists(outfile)) {
+  incomeved_plot <- ggplot(pums_clean, aes(x = SCHL, y = PINCP)) +
+    geom_point(alpha = 0.2) +
+    geom_smooth(method = "loess") +
+    scale_y_continuous(labels = label_number()) +
+    labs(title = "Income vs Education", x = "Years of School (Education)", y = "Income")
+  ggsave(outfile, plot = incomeved_plot, width = 10, height = 6, dpi = 300)
+}
+```
+
+![Personal income versus educational attainment (SCHL code), with a loess smoother.](./eda-incomeved-plot.png){#fig-income-edu}
+
+```{r}
+#| label: fig-income-group
+#| echo: false
+#| warning: false
+#| fig-height: 3.2
+#| fig-cap: "Personal income by gender (left) and race (right). The y-axis is truncated at $200,000."
+
+p_gender <- ggplot(pums_clean, aes(x = factor(SEX), y = PINCP)) +
+  geom_boxplot() +
+  coord_cartesian(ylim = c(0, 200000)) +
+  scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "k")) +
+  labs(x = "Gender", y = "Income") +
+  theme_minimal()
+
+p_race <- ggplot(pums_clean, aes(x = factor(RAC1P), y = PINCP)) +
+  geom_boxplot() +
+  coord_cartesian(ylim = c(0, 200000)) +
+  scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "k")) +
+  labs(x = "Race", y = NULL) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  scale_x_discrete(labels = c(
+    "White alone" = "White",
+    "Black or African American alone" = "Black",
+    "American Indian alone" = "AIAN",
+    "Alaska Native alone" = "Alaska Nat.",
+    "AIAN tribes specified" = "AIAN (tribe)",
+    "Asian alone" = "Asian",
+    "Native Hawaiian and Other Pacific Islander alone" = "NHPI",
+    "Some other race alone" = "Other",
+    "Two or More Races" = "Two or More"
+  ))
+
+p_gender + p_race + plot_layout(widths = c(1, 3))
+```
+
+Personal income is strongly right-skewed, with a small number of residents earning far more than the median (@fig-income-dist). On the log scale the distribution is much closer to symmetric, which is why we model log income. Income rises with age early in working life, plateaus in middle age, and declines at older ages (@fig-income-age), so the models include a quadratic age term. Income also rises with educational attainment (@fig-income-edu). Education is measured by the SCHL attainment code, which runs from 1 (no schooling) to 24 (doctorate); we treat it as a numeric score. Boxplots by gender and race show differences in median income across groups (@fig-income-group), supporting their inclusion as categorical predictors.
+
+```{r}
+#| label: fig-gap-eda
+#| echo: false
+#| warning: false
+#| fig-height: 3
+#| fig-cap: "Median personal income by age group and gender within four education groups (analytic sample, unweighted). If gender, age, and education affected log income independently, the proportional distance between the lines would be the same in every age group and panel."
+
+pums_q1 |>
+  mutate(
+    AGE_group = cut(AGEP, breaks = c(14, 24, 34, 44, 54, 64, Inf),
+                    labels = c("15-24", "25-34", "35-44", "45-54", "55-64", "65+")),
+    EDU_group = case_when(
+      SCHL <= 17 ~ "HS or less",
+      SCHL <= 20 ~ "Some college / Assoc.",
+      SCHL == 21 ~ "Bachelor's",
+      TRUE       ~ "Graduate"
+    ),
+    EDU_group = factor(EDU_group, levels = c("HS or less", "Some college / Assoc.",
+                                             "Bachelor's", "Graduate"))
+  ) |>
+  group_by(EDU_group, AGE_group, SEX) |>
+  summarise(median_income = median(PINCP), .groups = "drop") |>
+  ggplot(aes(x = AGE_group, y = median_income, colour = SEX, group = SEX)) +
+  geom_line() +
+  geom_point(size = 1.5) +
+  facet_wrap(~ EDU_group, nrow = 1) +
+  scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "k")) +
+  scale_colour_manual(values = c("Male" = "#6B6B6B", "Female" = "#C0392B")) +
+  labs(x = "Age group", y = "Median income", colour = NULL) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        legend.position = "bottom")
+```
+
+@fig-gap-eda breaks median income down by gender, age, and education together. A model with only main effects assumes the proportional gap between men and women is the same at every age and education level. Any visible change in that gap across age groups or education panels is the reason we test gender $\times$ age and gender $\times$ education interactions below.
+
+### Models for inference
+
+All models use log personal income as the response and are fit by ordinary least squares to the analytic sample (n = 151,765). A coefficient $\beta$ corresponds to a $100 \times (e^{\beta} - 1)$ percent difference in income for a one-unit change in that predictor, holding the others fixed. Modeling log income therefore keeps the results interpretable while addressing the skew and non-constant variance seen in the untransformed model. We fit a sequence of nested models:
+
+- **M1 (initial):** log(Income) = Age + Age² + Education + Gender + Race + Birthplace + Household size
+- **M2 (base):** M1 without birthplace and household size
+- **M3a:** M2 + Gender $\times$ Education
+- **M3 (final):** M3a + Gender $\times$ Age + Gender $\times$ Age²
+
+The gender $\times$ age interaction includes both the linear and quadratic age terms, so men and women can have differently shaped age–income profiles. Each step is tested with a partial F-test. Because the sample is so large, even tiny effects are statistically significant, so we also report the change in adjusted $R^2$ to judge whether a term matters in practice. Multicollinearity in M2 was assessed with variance inflation factors (VIF).
+
+```{r}
+#| label: q1-models
+#| include: false
+
+# Untransformed base model, kept only for the diagnostic comparison
+model2 <- lm(PINCP ~ AGEP + I(AGEP^2) + SCHL + SEX + RAC1P, data = pums_q1)
+
+# Log-income models
+model1_log <- lm(logPINCP ~ AGEP + I(AGEP^2) + SCHL + SEX + RAC1P + POBP_binary + NP,
+                 data = pums_q1)
+model2_log <- lm(logPINCP ~ AGEP + I(AGEP^2) + SCHL + SEX + RAC1P, data = pums_q1)
+model3_log <- lm(logPINCP ~ AGEP + SCHL + SEX + RAC1P, data = pums_q1)   # linear age only
+
+# Gender interactions
+model_int_edu <- update(model2_log, . ~ . + SEX:SCHL)
+model_int     <- update(model_int_edu, . ~ . + SEX:AGEP + SEX:I(AGEP^2))
+
+vif(model2_log)
+
+# Partial F-tests for each nested step
+adj_r2 <- function(m) summary(m)$adj.r.squared
+nested <- list(
+  list("Birthplace + household size (M1 vs M2)", model2_log,    model1_log),
+  list("Quadratic age term (M2 vs linear age)",  model3_log,    model2_log),
+  list("Gender x education (M3a vs M2)",         model2_log,    model_int_edu),
+  list("Gender x age, age² (M3 vs M3a)",         model_int_edu, model_int)
+)
+nested_tbl <- map_dfr(nested, function(x) {
+  a <- anova(x[[2]], x[[3]])
+  tibble(
+    Test       = x[[1]],
+    df         = a$Df[2],
+    F          = a$F[2],
+    p          = a$`Pr(>F)`[2],
+    delta_adj  = adj_r2(x[[3]]) - adj_r2(x[[2]])
+  )
+})
+```
+
+### Prediction on held-out data
+
+```{r}
+#| label: q1-model-lasso
+#| include: false
+
+# Candidate predictors: everything except the response, high-cardinality codes,
+# the person weight, and income components / income-derived variables
+# (PINCP is the sum of WAGP, SEMP, RETP, SSP, SSIP, PAP and other sources).
+lasso_vars <- pums_q1 |>
+  select(-c(OCCP, FOD1P, NAICSP, PINCP, PERNP, WAGP, POVPIP, HICOV, ESR,
+            HINCP, RETP, SSP, SSIP, PAP, SEMP, PWGTP, YOEP, MIGSP))
+
+# Keep only rows with complete data on the candidate predictors
+pums_lasso <- as.data.frame(drop_na(lasso_vars))
+
+form <- logPINCP ~ . + I(AGEP^2)
+
+# Predictor matrix for glmnet (-1 drops the intercept; glmnet adds its own)
+X <- model.matrix(form, data = pums_lasso)[, -1]
+y <- pums_lasso$logPINCP
+
+# --- Train / test split ---
+set.seed(2026)
+train_idx <- sample(nrow(pums_lasso), size = floor(0.8 * nrow(pums_lasso)))
+
+X_train <- X[train_idx, ];  X_test <- X[-train_idx, ]
+y_train <- y[train_idx];    y_test <- y[-train_idx]
+train_df <- pums_lasso[train_idx, ]
+test_df  <- pums_lasso[-train_idx, ]
+
+# LASSO with lambda chosen by CV on the training set only
+lasso.cv <- cv.glmnet(X_train, y_train, nfolds = 10)
+
+# OLS models refit on the same training rows
+ols_base <- lm(formula(model2_log), data = train_df)
+ols_int  <- lm(formula(model_int),  data = train_df)
+
+# --- Prediction error ---
+rmse <- function(obs, pred) sqrt(mean((obs - pred)^2))
+r2   <- function(obs, pred) 1 - sum((obs - pred)^2) / sum((obs - mean(obs))^2)
+
+pred_train <- list(
+  "Baseline (training mean)"         = rep(mean(y_train), length(y_train)),
+  "OLS: base (M2)"                   = predict(ols_base, newdata = train_df),
+  "OLS: gender interactions (M3)"    = predict(ols_int,  newdata = train_df),
+  "LASSO (lambda.min)"               = as.numeric(predict(lasso.cv, newx = X_train, s = "lambda.min")),
+  "LASSO (lambda.1se)"               = as.numeric(predict(lasso.cv, newx = X_train, s = "lambda.1se"))
+)
+pred_test <- list(
+  "Baseline (training mean)"         = rep(mean(y_train), length(y_test)),
+  "OLS: base (M2)"                   = predict(ols_base, newdata = test_df),
+  "OLS: gender interactions (M3)"    = predict(ols_int,  newdata = test_df),
+  "LASSO (lambda.min)"               = as.numeric(predict(lasso.cv, newx = X_test, s = "lambda.min")),
+  "LASSO (lambda.1se)"               = as.numeric(predict(lasso.cv, newx = X_test, s = "lambda.1se"))
+)
+
+n_nonzero <- function(s) sum(coef(lasso.cv, s = s)[-1, 1] != 0)
+
+pred_tbl <- tibble(
+  Model        = names(pred_test),
+  Predictors   = c(0, length(coef(ols_base)) - 1, length(coef(ols_int)) - 1,
+                   n_nonzero("lambda.min"), n_nonzero("lambda.1se")),
+  train_rmse   = map_dbl(pred_train, ~ rmse(y_train, .x)),
+  test_rmse    = map_dbl(pred_test,  ~ rmse(y_test,  .x)),
+  test_r2      = map_dbl(pred_test,  ~ r2(y_test,   .x))
+)
+pt <- function(model, col) pred_tbl[[col]][pred_tbl$Model == model]
+```
+
+To check how well the models predict income for people they were not fit to, we split the data into a training set (80%) and a test set (20%) with a fixed random seed. The LASSO searches a broad candidate set: every cleaned ACS variable except the response, the high-cardinality occupation, industry, and field-of-degree codes, the person weight, any variable that is a component of or derived from personal income (wages, earnings, self-employment, retirement, Social Security, SSI, and public-assistance income, household income, and the poverty ratio), and two variables that are recorded only for small groups: year of entry to the U.S. (foreign-born residents only) and state of prior residence (recent movers only). Including the income components would let a model "predict" income from its own parts, and including the two small-group variables would limit the comparison to those groups. Several remaining candidates, such as commute time and place of work, are recorded only for people who were working, so the comparison uses the 67,155 residents with complete data on every candidate (44.2% of the analytic sample). All models in the comparison are fit to the same training rows.
+
+The LASSO penalty $\lambda$ was chosen by 10-fold cross-validation on the training set only (@fig-lasso-cv). We keep both $\lambda_{min}$, which minimizes cross-validated error, and $\lambda_{1se}$, the largest $\lambda$ within one standard error of that minimum, which gives a sparser model. M2 and M3 are refit on the same training rows. All four models, plus a baseline that predicts the training-set mean for everyone, are scored on the test set by root mean squared error (RMSE) and $R^2$ on the log scale.
+
+## Results
+
+### Model diagnostics
+
+```{r}
+#| label: fig-diagnostics
+#| echo: false
+#| warning: false
+#| fig-height: 5
+#| fig-cap: "Residuals versus fitted values (top) and normal QQ plots (bottom) for the base model fit to untransformed income (left) and log income (right). Plots show a random sample of 20,000 residuals."
+
+set.seed(2026)
+diag_idx <- sample(nrow(pums_q1), 20000)
+diag_df <- tibble(
+  model  = rep(c("Untransformed income", "Log income"), each = 20000),
+  fitted = c(fitted(model2)[diag_idx], fitted(model2_log)[diag_idx]),
+  resid  = c(resid(model2)[diag_idx],  resid(model2_log)[diag_idx])
+) |>
+  mutate(model = factor(model, levels = c("Untransformed income", "Log income")))
+
+d_resid <- ggplot(diag_df, aes(fitted, resid)) +
+  geom_point(alpha = 0.1, size = 0.4) +
+  geom_hline(yintercept = 0, colour = "#C0392B") +
+  facet_wrap(~ model, scales = "free") +
+  labs(x = "Fitted value", y = "Residual") +
+  theme_classic()
+
+d_qq <- ggplot(diag_df, aes(sample = resid)) +
+  stat_qq(size = 0.4, alpha = 0.3) +
+  stat_qq_line(colour = "#C0392B") +
+  facet_wrap(~ model, scales = "free") +
+  labs(x = "Theoretical quantile", y = "Sample quantile") +
+  theme_classic()
+
+d_resid / d_qq
+```
+
+@fig-diagnostics compares residuals from the base model fit to raw income and to log income. The untransformed model's residuals fan out as fitted income rises and depart sharply from the QQ line in the upper tail, so its standard errors and p-values cannot be trusted. The log model removes most of the non-constant variance and the upper-tail skew; its remaining departure from normality is in the lower tail, among residents with very small positive incomes. With a sample this large, moderate non-normality has little effect on the coefficient estimates, but it is a reason to read p-values cautiously. VIFs were near 1 for all predictors except age and age², whose moderate collinearity is expected for a polynomial term and does not affect fit.
+
+### Model selection and the gender interactions
+
+```{r}
+#| label: tbl-nested
+#| echo: false
+#| tbl-cap: "Partial F-tests for each nested model step (analytic sample). Change in adjusted R² is in percentage points."
+
+nested_tbl |>
+  mutate(
+    F         = formatC(F, format = "f", digits = 1, big.mark = ","),
+    p         = ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 3)),
+    delta_adj = formatC(100 * delta_adj, format = "f", digits = 2)
+  ) |>
+  kable(col.names = c("Term(s) added", "df", "F", "p", "Change in adj. R²"),
+        align = c("l", "c", "c", "c", "c"), booktabs = TRUE) |>
+  kable_styling(latex_options = c("striped", "hold_position"),
+                full_width = FALSE, font_size = 9)
+```
+
+```{r}
+#| label: q1-gap
+#| include: false
+
+# Predicted female-vs-male income gap from the final model at selected ages and
+# education levels (SCHL 16 = HS diploma, 21 = bachelor's, 22 = master's).
+# The gap does not depend on race, because there is no gender x race term.
+gap_grid <- expand_grid(AGEP = c(25, 40, 55), SCHL = c(16, 21, 22)) |>
+  crossing(SEX = factor(c("Male", "Female"), levels = levels(pums_q1$SEX))) |>
+  mutate(RAC1P = factor("White alone", levels = levels(pums_q1$RAC1P)))
+
+gap_tbl <- gap_grid |>
+  mutate(pred = predict(model_int, newdata = gap_grid)) |>
+  select(AGEP, SCHL, SEX, pred) |>
+  pivot_wider(names_from = SEX, values_from = pred) |>
+  mutate(gap = 100 * (exp(Female - Male) - 1))
+
+gap_at <- function(age, schl) gap_tbl$gap[gap_tbl$AGEP == age & gap_tbl$SCHL == schl]
+gap_txt <- function(age, schl) {
+  g <- gap_at(age, schl)
+  paste0(formatC(abs(g), format = "f", digits = 0), "% ", ifelse(g < 0, "lower", "higher"))
+}
+
+# Percent change per SCHL step, for men and for women
+b <- coef(model_int)
+edu_term <- grep("SCHL:SEXFemale|SEXFemale:SCHL", names(b), value = TRUE)
+edu_men   <- 100 * (exp(b["SCHL"]) - 1)
+edu_women <- 100 * (exp(b["SCHL"] + b[edu_term]) - 1)
+```
+
+```{r}
+#| label: tbl-coef
+#| echo: false
+#| tbl-cap: "Coefficients from the final model (M3), response = log personal income. Reference groups: male, White alone. Main effects of age and education apply to men; the 'x Female' terms give the difference for women."
+
+label_term <- function(t) {
+  t |>
+    str_replace_all("I\\(AGEP\\^2\\)", "Age²") |>
+    str_replace_all("AGEP", "Age") |>
+    str_replace_all("SCHL", "Education") |>
+    str_replace_all("SEXFemale", "Female") |>
+    str_replace_all("RAC1P", "Race: ")
+}
+
+broom::tidy(model_int, conf.int = TRUE) |>
+  filter(term != "(Intercept)", !is.na(estimate)) |>
+  mutate(
+    # put "Female" last in each interaction label, e.g. "Age x Female"
+    term = map_chr(str_split(term, ":"), function(parts) {
+      parts <- label_term(parts)
+      paste(c(parts[parts != "Female"], parts[parts == "Female"]), collapse = " x ")
+    }),
+    Estimate = formatC(estimate, format = "f", digits = 4),
+    `95% CI` = paste0("[", formatC(conf.low, format = "f", digits = 4), ", ",
+                      formatC(conf.high, format = "f", digits = 4), "]"),
+    p = ifelse(p.value < 0.001, "< 0.001", formatC(p.value, format = "f", digits = 3))
+  ) |>
+  select(Term = term, Estimate, `95% CI`, p) |>
+  kable(align = c("l", "r", "c", "c"), booktabs = TRUE) |>
+  kable_styling(latex_options = c("striped", "hold_position"),
+                full_width = FALSE, font_size = 9)
+```
+
+```{r}
+#| label: tbl-gap
+#| echo: false
+#| tbl-cap: "Estimated income of women relative to men of the same age and education, from the final model (percent difference; negative = women earn less). The estimate is the same for every race because the model has no gender x race term."
+
+gap_tbl |>
+  mutate(
+    Education = case_when(
+      SCHL == 16 ~ "High school diploma",
+      SCHL == 21 ~ "Bachelor's degree",
+      SCHL == 22 ~ "Master's degree"
+    ),
+    gap = paste0(formatC(gap, format = "f", digits = 1), "%")
+  ) |>
+  select(Education, AGEP, gap) |>
+  pivot_wider(names_from = AGEP, values_from = gap, names_prefix = "Age ") |>
+  kable(align = c("l", "c", "c", "c"), booktabs = TRUE) |>
+  kable_styling(latex_options = c("striped", "hold_position"),
+                full_width = FALSE, font_size = 9)
+```
+
+Dropping birthplace and household size from M1 changes adjusted $R^2$ by only 0.15 percentage points (@tbl-nested), so we use the simpler M2 as the base model. Both gender interaction blocks improve the fit: adding gender $\times$ education gives F = 10.7 and adding gender $\times$ age gives F = 227.1. Together they raise adjusted $R^2$ by 0.24 percentage points. The final model M3 explains 19.8% of the variation in log income (@tbl-coef).
+
+The interactions show that the gender gap is not a single number. For a resident with a high school diploma, the model estimates that women's income is 24% lower than men's at age 25 and 42% lower at age 55. With a bachelor's degree, the corresponding estimates are 19% lower at 25 and 39% lower at 55 (@tbl-gap). Each one-step increase in the education code is associated with 10.3% higher income for men and 11.6% for women.
+
+### Prediction on held-out data
+
+```{r}
+#| label: tbl-pred
+#| echo: false
+#| tbl-cap: "Prediction error on the training and held-out test sets (log personal income; complete-case subsample). All models were fit to the same 80% training split."
+
+pred_tbl |>
+  mutate(across(c(train_rmse, test_rmse, test_r2), ~ formatC(.x, format = "f", digits = 3))) |>
+  kable(col.names = c("Model", "Predictors", "Train RMSE", "Test RMSE", "Test R²"),
+        align = c("l", "c", "c", "c", "c"), booktabs = TRUE) |>
+  kable_styling(latex_options = c("striped", "hold_position"),
+                full_width = FALSE, font_size = 9)
+```
+
+```{r}
+#| label: fig-lasso-cv
+#| echo: false
+#| warning: false
+#| fig-height: 3.5
+#| fig-cap: "Ten-fold cross-validated mean squared error (log income) across values of the LASSO penalty, training set only. The dashed lines mark lambda.min and lambda.1se; the top axis gives the number of non-zero coefficients."
+
+plot(lasso.cv)
+```
+
+```{r}
+#| label: tbl-lasso
+#| echo: false
+#| warning: false
+#| tbl-cap: "The 15 largest of the 56 non-zero LASSO coefficients at lambda.1se, converted to percent difference in income."
+
+coef_1se <- coef(lasso.cv, s = "lambda.1se")
+coef_vec <- setNames(as.vector(coef_1se), rownames(coef_1se))
+selected <- coef_vec[-1][coef_vec[-1] != 0]
+
+tibble(Variable = names(selected), coefficient = selected) |>
+  arrange(desc(abs(coefficient))) |>
+  slice_head(n = 15) |>
+  mutate(
+    `% difference` = formatC(100 * (exp(coefficient) - 1), format = "f", digits = 1),
+    coefficient    = formatC(coefficient, format = "f", digits = 3)
+  ) |>
+  kable(col.names = c("Variable", "Coefficient (log)", "% difference"),
+        align = c("l", "r", "r"), booktabs = TRUE) |>
+  kable_styling(latex_options = c("striped", "hold_position"),
+                full_width = FALSE, font_size = 9)
+```
+
+On the held-out test set (@tbl-pred), the base regression M2 reaches an RMSE of 0.915 and $R^2$ of 0.264, compared with 1.067 for the baseline that ignores every predictor. Adding the gender interactions changes the test RMSE only to 0.914. The LASSO at $\lambda_{1se}$ uses 56 predictors and reaches a test RMSE of 0.734 ($R^2$ = 0.526), almost the same as 0.730 with 137 predictors at $\lambda_{min}$. For every model, training and test RMSE are close, so none is overfitting. On the log scale, an RMSE of 0.73 means a typical LASSO prediction is off by a factor of about 2.1. The largest LASSO coefficients are listed in @tbl-lasso.
+
+## Conclusion and Discussion
+
+Demographic characteristics predict personal income only partly. The final regression model explains 19.8% of the variation in log income among Oregon residents with positive income. It predicts held-out data about as well as it fits the training data, so its modest fit reflects how much income varies among people of the same age, education, gender, and race, not overfitting. Within that limit, the associations are clear and precisely estimated: income rises with education, follows an inverted-U shape over age, and is lower for women than for men with the same characteristics.
+
+The size of the gender gap depends on age and education. Women's estimated income relative to men's goes from 24% lower at age 25 to 42% lower at age 55 for a high school graduate, and from 19% lower to 39% lower for a college graduate. A model that assumes these factors act independently would report one average gap and hide this variation. The interaction terms are decisive statistically, but they add only 0.24 percentage points of adjusted $R^2$. They matter for describing who earns less, not for predicting income more accurately.
+
+On held-out data the LASSO's test RMSE was lower than the regression models' (0.734 versus 0.914 for M3), and it explained about twice as much of the variation in log income ($R^2$ of 0.526 versus 0.266). The LASSO draws on variables that the demographic models leave out, such as place of work, class of worker, school enrollment, marital status, housing tenure, and area of residence (@tbl-lasso). Several of these are partly outcomes of the same processes that produce income differences, so the LASSO is the better tool for prediction while the smaller regression is the better tool for describing demographic differences.
+
+### Limitations
+
+The models are fit to the unweighted sample, so the estimates describe the sample rather than the Oregon population, and the standard errors ignore the clustering of the PUMS design. The analysis covers only residents with positive income and does not model who has zero or negative income. Education is treated as a numeric code, which assumes equal steps between attainment levels. The prediction comparison uses the complete-case subsample, which consists of people who were working at the time of the survey, so its error rates may not carry over to the full population. Finally, all results are cross-sectional associations and do not identify causal effects of education, age, or gender on income.
+
+## Citations
+
+1. U.S. Census Bureau. (2026). 2020–2024 American Community Survey 5-year Public Use Microdata Sample (PUMS). U.S. Department of Commerce. https://www.census.gov/programs-surveys/acs/microdata.html
+
+2. Mason, H., & Wiggins, C. (2010). A Taxonomy of Data Science. (Archived manuscript / teaching document). Accessed on 4/10/2026 https://introdatasci.dlilab.com/pdf/A_Taxonomy_of_Data_Science.pdf
+
+## Appendix
+
+```{r appendix-collect, include=FALSE}
+all_chunks <- setdiff(knitr::all_labels(), c("appendix-collect", "appendix"))
+```
+
+```{r appendix, ref.label=all_chunks}
+#| echo: true
+#| eval: false
+
+```
